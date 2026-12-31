@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+submission.csv
+*.parquet
+models/
+.pytest_cache/
+.ipynb_checkpoints/

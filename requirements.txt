@@ -1,0 +1,6 @@
+numpy>=1.26
+polars>=0.20
+lightgbm>=4.3
+orjson>=3.9
+pyarrow>=15
+tqdm>=4.66
