@@ -7,3 +7,4 @@ submission.csv
 models/
 .pytest_cache/
 .ipynb_checkpoints/
+submission.zip

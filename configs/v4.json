@@ -1,0 +1,45 @@
+{
+  "data_dir": "data/raw",
+  "work_dir": "data/work",
+  "max_aid": 1900000,
+  "neighbours_k": 50,
+  "window": 8,
+  "click_gap_days": 1.0,
+  "buy_gap_days": 14.0,
+  "min_source_count": 3,
+  "min_target_count": 5,
+  "partitions": 16,
+  "history_aids": 50,
+  "candidate_cap": 500,
+  "popularity_fallback": 30,
+  "batch_sessions": 4000,
+  "valid_days": 7,
+  "train_sessions": 150000,
+  "eval_sessions": 15000,
+  "seed": 42,
+  "negative_keep": {
+    "clicks": 0.1,
+    "carts": 0.3,
+    "orders": 0.6
+  },
+  "lgbm_params": {
+    "objective": "lambdarank",
+    "metric": "ndcg",
+    "ndcg_eval_at": [
+      20
+    ],
+    "learning_rate": 0.04,
+    "num_leaves": 191,
+    "min_data_in_leaf": 60,
+    "feature_fraction": 0.85,
+    "bagging_fraction": 0.85,
+    "bagging_freq": 1,
+    "lambda_l2": 5.0,
+    "num_threads": 4,
+    "verbosity": -1
+  },
+  "num_boost_round": 600,
+  "early_stopping_rounds": 60,
+  "ensemble_seeds": 3,
+  "heuristic_blend": 0.15
+}

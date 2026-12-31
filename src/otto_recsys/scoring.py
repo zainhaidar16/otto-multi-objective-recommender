@@ -36,6 +36,12 @@ FEATURES = [
     # session context
     "sess_len", "sess_distinct", "sess_clicks", "sess_carts",
     "sess_orders", "sess_duration_h",
+    # v3: ranks among all generated candidates + score transforms
+    "rank_h_clicks", "rank_h_carts", "rank_h_orders",
+    "log_s_click", "log_s_buy", "log_s_all",
+    "ratio_buy_click", "ratio_all_click",
+    "hist_total", "pop_total", "pop_recent_share",
+    "sources_per_seed",
 ]
 
 # heuristic blend of matrix scores per objective (baseline + ranker input)
@@ -148,10 +154,36 @@ def generate_candidates(sessions: list[SessionInput], matrices: Matrices,
              + wp * pl.col("s_pop")).cast(pl.Float32).alias(f"h_{obj}"))
     df = df.with_columns(
         (0.1 * pl.col("h_clicks") + 0.3 * pl.col("h_carts")
-         + 0.6 * pl.col("h_orders")).alias("_h_weighted"))
-    df = (df.sort(["sess", "_h_weighted"], descending=[False, True])
-            .group_by("sess", maintain_order=True).head(cfg.candidate_cap)
-            .drop("_h_weighted"))
+         + 0.6 * pl.col("h_orders")).alias("_h_weighted"),
+        pl.col("h_clicks").rank("ordinal", descending=True).over("sess")
+          .cast(pl.Float32).alias("rank_h_clicks"),
+        pl.col("h_carts").rank("ordinal", descending=True).over("sess")
+          .cast(pl.Float32).alias("rank_h_carts"),
+        pl.col("h_orders").rank("ordinal", descending=True).over("sess")
+          .cast(pl.Float32).alias("rank_h_orders"),
+        pl.col("s_click").log1p().cast(pl.Float32).alias("log_s_click"),
+        pl.col("s_buy").log1p().cast(pl.Float32).alias("log_s_buy"),
+        pl.col("s_all").log1p().cast(pl.Float32).alias("log_s_all"),
+        (pl.col("s_buy") / (pl.col("s_click") + 0.01))
+          .cast(pl.Float32).alias("ratio_buy_click"),
+        (pl.col("s_all") / (pl.col("s_click") + 0.01))
+          .cast(pl.Float32).alias("ratio_all_click"),
+    )
+    # Keep the union of per-objective top lists (plus every history aid):
+    # capping by the metric-weighted score alone crowds out click
+    # candidates, because orders dominate the weighted blend.
+    keep_frames = []
+    for col in ("_h_weighted", "h_clicks", "h_carts", "h_orders"):
+        cap = cfg.candidate_cap if col == "_h_weighted" \
+            else max(40, cfg.candidate_cap // 2)
+        keep_frames.append(
+            df.sort(["sess", col], descending=[False, True])
+              .group_by("sess", maintain_order=True).head(cap)
+              .select("sess", "aid"))
+    keep_frames.append(df.filter(pl.col("s_hist") > 0).select("sess", "aid"))
+    keep_keys = pl.concat(keep_frames).unique()
+    df = df.join(keep_keys, on=["sess", "aid"], how="semi") \
+           .drop("_h_weighted")
 
     # history features
     df = df.join(hist_df, on=["sess", "aid"], how="left").with_columns(
@@ -161,6 +193,9 @@ def generate_candidates(sessions: list[SessionInput], matrices: Matrices,
         pl.col("hist_orders").fill_null(0).cast(pl.Float32),
         pl.col("hist_recency").fill_null(0.0).cast(pl.Float32),
         pl.col("hist_last_type").fill_null(-1).cast(pl.Float32),
+        (pl.col("hist_clicks").fill_null(0) + pl.col("hist_carts").fill_null(0)
+         + pl.col("hist_orders").fill_null(0)).cast(pl.Float32)
+          .alias("hist_total"),
     )
     # item popularity features (numpy lookup by aid)
     aid = df["aid"].to_numpy().astype(np.int64)
@@ -175,6 +210,9 @@ def generate_candidates(sessions: list[SessionInput], matrices: Matrices,
         pl.Series("popr_orders", np.log1p(popr[:, 2])),
         pl.Series("cart_rate", pop[:, 1] / (pop[:, 0] + 10.0)),
         pl.Series("order_rate", pop[:, 2] / (pop[:, 1] + 10.0)),
+        pl.Series("pop_total", np.log1p(pop.sum(axis=1))),
+        pl.Series("pop_recent_share",
+                  popr.sum(axis=1) / (pop.sum(axis=1) + 10.0)),
     )
     # session features
     sf = np.asarray(sess_feats, dtype=np.float32)
@@ -183,6 +221,9 @@ def generate_candidates(sessions: list[SessionInput], matrices: Matrices,
                               "sess_carts", "sess_orders",
                               "sess_duration_h"]):
         df = df.with_columns(pl.Series(name, sf[sess, j]))
+    df = df.with_columns(
+        (pl.col("n_sources") / pl.col("sess_distinct").clip(1))
+        .cast(pl.Float32).alias("sources_per_seed"))
     return df.sort(["sess", "h_orders"], descending=[False, True])
 
 

@@ -23,15 +23,20 @@ from .scoring import SessionInput, generate_candidates
 
 def predict_submission(test: EventStore, matrices: Matrices,
                        models: dict | None, cfg: Config,
-                       out_csv: str | Path) -> dict:
+                       out_csv: str | Path, start_session: int = 0) -> dict:
+    """Stream test sessions to CSV; ``start_session`` resumes a partial
+    file by appending (runtime restarts killed two predict runs)."""
     out_csv = Path(out_csv)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     popular = {o: matrices.top_popular(o, 50).tolist() for o in OBJECTIVES}
     rows = 0
-    with open(out_csv, "w", newline="") as fh:
+    mode = "a" if start_session else "w"
+    with open(out_csv, mode, newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["session_type", "labels"])
-        for start in range(0, test.n_sessions, cfg.batch_sessions):
+        if not start_session:
+            writer.writerow(["session_type", "labels"])
+        for start in range(start_session, test.n_sessions,
+                           cfg.batch_sessions):
             end = min(start + cfg.batch_sessions, test.n_sessions)
             sessions = []
             for row in range(start, end):

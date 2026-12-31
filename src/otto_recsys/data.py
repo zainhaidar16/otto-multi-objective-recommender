@@ -89,24 +89,76 @@ class EventStore:
         return self.aid[s:e], self.ts[s:e], self.typ[s:e]
 
     def stats(self) -> dict:
-        counts = np.bincount(np.asarray(self.typ), minlength=3)
+        counts = np.zeros(3, dtype=np.int64)
+        seen = np.zeros(int(self.aid.max()) + 1 if self.n_events else 1,
+                        dtype=bool)
+        for s in range(0, self.n_events, 20_000_000):
+            e = min(s + 20_000_000, self.n_events)
+            counts += np.bincount(np.asarray(self.typ[s:e]), minlength=3)
+            seen[np.asarray(self.aid[s:e])] = True
         return {
             "sessions": int(self.n_sessions),
             "events": int(self.n_events),
             "clicks": int(counts[0]),
             "carts": int(counts[1]),
             "orders": int(counts[2]),
-            "unique_aids": int(len(np.unique(np.asarray(self.aid)))),
+            "unique_aids": int(seen.sum()),
             "ts_min": int(self.ts.min()) if self.n_events else None,
             "ts_max": int(self.ts.max()) if self.n_events else None,
         }
 
 
+def _flatten_polars(path: Path, out: Path,
+                    max_sessions: int | None) -> EventStore | None:
+    """Fast path: Polars' Rust NDJSON parser, exploded in session chunks.
+
+    A pure-Python loop over 216M events takes ~30+ minutes; this takes
+    a few minutes.  Returns None if Polars is unavailable.
+    """
+    try:
+        import polars as pl
+    except ImportError:
+        return None
+    schema = {"session": pl.Int64,
+              "events": pl.List(pl.Struct({"aid": pl.Int64,
+                                           "ts": pl.Int64,
+                                           "type": pl.Utf8}))}
+    lf = pl.scan_ndjson(path, schema=schema)
+    if max_sessions:
+        lf = lf.head(max_sessions)
+    meta = lf.select("session",
+                     pl.col("events").list.len().alias("n")).collect()
+    session_ids = meta["session"].to_numpy()
+    offsets = np.zeros(len(session_ids) + 1, dtype=np.int64)
+    np.cumsum(meta["n"].to_numpy(), out=offsets[1:])
+    type_map = {"clicks": 0, "carts": 1, "orders": 2}
+    with open(out / "aid.bin", "wb") as fa, open(out / "ts.bin", "wb") as ft, \
+            open(out / "typ.bin", "wb") as fy:
+        done = 0
+        events_lf = lf.select("events").explode("events").unnest("events")
+        for chunk in events_lf.collect_batches(chunk_size=5_000_000):
+            chunk["aid"].to_numpy().astype(np.int32).tofile(fa)
+            chunk["ts"].to_numpy().astype(np.int64).tofile(ft)
+            chunk["type"].replace_strict(type_map, return_dtype=pl.Int8) \
+                .to_numpy().astype(np.int8).tofile(fy)
+            done += chunk.height
+            print(f"  flattened {done:,}/{offsets[-1]:,} events",
+                  flush=True)
+    np.save(out / "session_ids.npy", session_ids.astype(np.int64))
+    np.save(out / "offsets.npy", offsets)
+    return EventStore(out)
+
+
 def flatten(path: str | Path, out_dir: str | Path,
             max_sessions: int | None = None) -> EventStore:
     """Stream a JSONL file into an :class:`EventStore` on disk."""
+    path = Path(path)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if path.suffix == ".jsonl":
+        store = _flatten_polars(path, out, max_sessions)
+        if store is not None:
+            return store
     session_ids: list[int] = []
     offsets: list[int] = [0]
     total = 0

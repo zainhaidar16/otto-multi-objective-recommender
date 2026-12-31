@@ -41,14 +41,30 @@ def _prepare(df: pl.DataFrame, objective: str, cfg: Config,
     return X, y[idx].astype(np.int32), groups
 
 
-def train_rankers(train_df: pl.DataFrame, eval_df: pl.DataFrame,
+def _prepare_parts(parts, objective, cfg, rng, n_train):
+    """Stream candidate parts, keep positives + sampled negatives only."""
+    Xs, ys, groups_all = [], [], []
+    cols = ["sess"] + FEATURES + [f"y_{objective}"]
+    for part in parts:
+        df = pl.read_parquet(part, columns=cols)
+        df = df.filter(pl.col("sess") < n_train)
+        if not df.height:
+            continue
+        X, y, groups = _prepare(df, objective, cfg, rng)
+        Xs.append(X); ys.append(y); groups_all.append(groups)
+    return (np.concatenate(Xs), np.concatenate(ys),
+            np.concatenate(groups_all))
+
+
+def train_rankers(train_parts, eval_df: pl.DataFrame,
                   cfg: Config, out_dir: str | Path) -> dict:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(cfg.seed)
     report = {}
     for objective in OBJECTIVES:
-        X, y, groups = _prepare(train_df, objective, cfg, rng)
+        X, y, groups = _prepare_parts(train_parts, objective, cfg, rng,
+                                      cfg.train_sessions)
         Xe, ye, groups_e = _prepare(eval_df, objective, cfg, rng,
                                     subsample=False)
         print(f"{objective}: train rows={len(y):,} positives={y.sum():,} "
@@ -100,7 +116,8 @@ def score_candidates(models: dict[str, list],
     """Add ``ranker_<objective>`` ensemble-mean score columns."""
     X = df.select(FEATURES).to_numpy().astype(np.float32)
     for objective in OBJECTIVES:
-        preds = np.mean([m.predict(X) for m in models[objective]], axis=0)
+        preds = np.mean([m.predict(X, num_threads=4)
+                         for m in models[objective]], axis=0)
         df = df.with_columns(
             pl.Series(f"ranker_{objective}", preds.astype(np.float32)))
     return df

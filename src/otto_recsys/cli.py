@@ -57,41 +57,56 @@ def cmd_validation_data(cfg: Config, args) -> None:
     matrices = Matrices(Path(cfg.work_dir) / "matrices_valid")
     total = cfg.train_sessions + cfg.eval_sessions
     inputs, gt, _ = truncated_sessions(store, cfg, total)
-    frames = []
+    # Write one parquet part per batch: with 500+ candidates/session the
+    # full candidate frame does not fit in RAM on an 8 GB machine.
+    parts_dir = Path(cfg.work_dir) / "validation_parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    for old in parts_dir.glob("part_*.parquet"):
+        old.unlink()
+    rows = 0
     for start in range(0, total, cfg.batch_sessions):
         batch = inputs[start:start + cfg.batch_sessions]
         df = generate_candidates(batch, matrices, cfg)
         df = attach_labels(df, gt[start:start + cfg.batch_sessions])
         df = df.with_columns((pl.col("sess") + start).alias("sess"))
-        frames.append(df)
+        df.write_parquet(parts_dir / f"part_{start:07d}.parquet")
+        rows += df.height
         print(f"candidates for {start + len(batch):,}/{total:,} sessions",
               flush=True)
-    df = pl.concat(frames)
-    out = Path(cfg.work_dir) / "validation_candidates.parquet"
-    df.write_parquet(out)
+    out = parts_dir
     gt_json = [{o: sorted(s) for o, s in g.items()} for g in gt]
     (Path(cfg.work_dir) / "validation_ground_truth.json").write_text(
         json.dumps(gt_json))
-    print(f"wrote {out}: {df.height:,} candidate rows")
+    print(f"wrote {out}: {rows:,} candidate rows")
 
 
 def _load_validation(cfg: Config):
-    df = pl.read_parquet(Path(cfg.work_dir) / "validation_candidates.parquet")
+    """Eval frame (in RAM) + train part paths (streamed) + ground truth."""
+    from .scoring import FEATURES
+    parts = sorted((Path(cfg.work_dir) / "validation_parts")
+                   .glob("part_*.parquet"))
+    n_train = cfg.train_sessions
+    cols = ["sess", "aid"] + FEATURES + [f"y_{o}" for o in OBJECTIVES]
+    eval_frames = []
+    for part in parts:
+        df = pl.read_parquet(part, columns=cols)
+        ev = df.filter(pl.col("sess") >= n_train)
+        if ev.height:
+            eval_frames.append(ev)
+    eval_df = pl.concat(eval_frames).with_columns(
+        (pl.col("sess") - n_train).alias("sess"))
     gt_raw = json.loads((Path(cfg.work_dir)
                          / "validation_ground_truth.json").read_text())
     gt = [{o: set(v) for o, v in g.items()} for g in gt_raw]
-    return df, gt
+    return parts, eval_df, gt
 
 
 def cmd_train(cfg: Config, args) -> None:
-    df, gt = _load_validation(cfg)
+    parts, eval_df, gt = _load_validation(cfg)
     n_train = cfg.train_sessions
-    train_df = df.filter(pl.col("sess") < n_train)
-    eval_df = df.filter(pl.col("sess") >= n_train).with_columns(
-        (pl.col("sess") - n_train).alias("sess"))
     eval_gt = gt[n_train:]
     models_dir = Path(cfg.work_dir) / "models"
-    train_rankers(train_df, eval_df, cfg, models_dir)
+    train_rankers(parts, eval_df, cfg, models_dir)
 
     models = load_rankers(models_dir, cfg)
     scored = score_candidates(models, eval_df)
@@ -133,7 +148,13 @@ def cmd_predict(cfg: Config, args) -> None:
     matrices = Matrices(Path(cfg.work_dir) / "matrices_full")
     models = None if args.heuristic_only else load_rankers(
         Path(cfg.work_dir) / "models", cfg)
-    info = predict_submission(test, matrices, models, cfg, args.out)
+    if models is not None and getattr(args, "best_seeds", None):
+        # e.g. --best-seeds clicks:1,carts:2,orders:0 (fast inference)
+        for pair in args.best_seeds.split(","):
+            obj, seed = pair.split(":")
+            models[obj] = [models[obj][int(seed)]]
+    info = predict_submission(test, matrices, models, cfg, args.out,
+                              start_session=getattr(args, "start_session", 0))
     print(info)
     print("validation:", validate_submission(args.out, test))
 
@@ -151,6 +172,8 @@ def main() -> None:
     p.add_argument("--out", default="submission.csv")
     p.add_argument("--blend", type=float, default=None)
     p.add_argument("--heuristic-only", action="store_true")
+    p.add_argument("--best-seeds", default=None)
+    p.add_argument("--start-session", type=int, default=0)
     sub.add_parser("all")
     args = parser.parse_args()
     cfg = Config.load(args.config)
@@ -174,6 +197,8 @@ def main() -> None:
         args.which = "full"; cmd_matrices(cfg, args)
         args.out, args.blend, args.heuristic_only = \
             "submission.csv", None, False
+        args.best_seeds = None
+        args.start_session = 0
         cmd_predict(cfg, args)
 
 

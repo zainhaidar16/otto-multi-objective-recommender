@@ -37,8 +37,8 @@ _TARGET_W = {  # target-type weights per matrix; 0 = pair not counted
     "buy": np.array([0.0, 1.0, 2.0], dtype=np.float32),
     "all": np.array([1.0, 3.0, 5.0], dtype=np.float32),
 }
-_CHUNK = 20_000_000
-_FLUSH_PAIRS = 8_000_000
+_CHUNK = 10_000_000
+_FLUSH_PAIRS = 4_000_000
 
 
 def _merge(agg_key, agg_w, key, weight):
@@ -59,17 +59,23 @@ def build_matrix(store: EventStore, cfg: Config, matrix: str,
     target_w = _TARGET_W[matrix]
     offsets = np.asarray(store.offsets)
 
-    agg_key: list = [None] * cfg.partitions
-    agg_w: list = [None] * cfg.partitions
+    # Partition aggregates are spilled to disk chunk files: holding all
+    # partitions in RAM at once (200M+ distinct pairs) OOM-killed the
+    # full-matrix build on an 8 GB machine.  Only one partition's
+    # aggregate is materialised at a time, during top-K extraction.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    spill: list[list[Path]] = [[] for _ in range(cfg.partitions)]
     buf_key: list[list] = [[] for _ in range(cfg.partitions)]
     buf_w: list[list] = [[] for _ in range(cfg.partitions)]
     buf_n = np.zeros(cfg.partitions, dtype=np.int64)
 
     def flush(p: int):
         if buf_key[p]:
-            agg_key[p], agg_w[p] = _merge(
-                agg_key[p], agg_w[p],
-                np.concatenate(buf_key[p]), np.concatenate(buf_w[p]))
+            uniq, agg = _merge(None, None, np.concatenate(buf_key[p]),
+                               np.concatenate(buf_w[p]))
+            path = out_dir / f".spill_{matrix}_{p}_{len(spill[p])}.npz"
+            np.savez(path, key=uniq, agg=agg)
+            spill[p].append(path)
             buf_key[p], buf_w[p], buf_n[p] = [], [], 0
 
     for start in range(0, store.n_events, _CHUNK):
@@ -126,12 +132,16 @@ def build_matrix(store: EventStore, cfg: Config, matrix: str,
     scores = np.zeros((cfg.max_aid + 1, cfg.neighbours_k), dtype=np.float32)
     for p in range(cfg.partitions):
         flush(p)
-        if agg_key[p] is None:
+        if not spill[p]:
             continue
-        uniq, agg = agg_key[p], agg_w[p]
+        uniq = agg = None
+        for path in spill[p]:
+            with np.load(path) as z:
+                uniq, agg = _merge(uniq, agg, z["key"], z["agg"])
+            path.unlink()
         x = (uniq >> 21).astype(np.int64)
         y = (uniq & ((1 << 21) - 1)).astype(np.int64)
-        score = np.log1p(agg) / np.sqrt(pop_total[y].astype(np.float32))
+        score = agg / np.sqrt(pop_total[y].astype(np.float32))
         order = np.lexsort((-score, x))  # source asc, score desc
         x, y, score = x[order], y[order], score[order]
         starts = np.where(np.r_[True, x[1:] != x[:-1]])[0]
@@ -169,17 +179,22 @@ def build_all(store: EventStore, cfg: Config, out_dir: str | Path,
 
 
 class Matrices:
-    """Loaded neighbour tables + popularity, memory-mapped."""
+    """Loaded neighbour tables + popularity, held in RAM.
+
+    Memory-mapping was ~20x slower for candidate generation: numpy
+    memmap fancy-indexing of 10k+ seed rows per batch dominates the
+    whole pipeline (36s of a 38s batch in profiling).  The tables are
+    ~2.3 GB at neighbours_k=50, which fits the target machine.
+    """
 
     def __init__(self, directory: str | Path):
         d = Path(directory)
-        self.neighbours = {m: np.load(d / f"{m}_neighbours.npy",
-                                      mmap_mode="r") for m in MATRIX_NAMES}
-        self.scores = {m: np.load(d / f"{m}_scores.npy", mmap_mode="r")
+        self.neighbours = {m: np.load(d / f"{m}_neighbours.npy")
+                           for m in MATRIX_NAMES}
+        self.scores = {m: np.load(d / f"{m}_scores.npy")
                        for m in MATRIX_NAMES}
-        self.popularity = np.load(d / "popularity.npy", mmap_mode="r")
-        self.popularity_recent = np.load(d / "popularity_recent.npy",
-                                         mmap_mode="r")
+        self.popularity = np.load(d / "popularity.npy")
+        self.popularity_recent = np.load(d / "popularity_recent.npy")
 
     def top_popular(self, objective: str, n: int) -> np.ndarray:
         from .config import TYPE_TO_ID
